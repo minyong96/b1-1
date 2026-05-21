@@ -385,3 +385,25 @@ agent-admin@ubuntu:~/agent-app$ tail -n 20 /var/log/agent-app/monitor.log
 ```
 * * * * * AGENT_HOME=/home/agent-admin/agent-app AGENT_PORT=15034 AGENT_LOG_DIR=/var/log/agent-app /home/agent-admin/agent-app/bin/monitor.sh >> /var/log/agent-app/monitor-cron.out 2>&1
 ```
+
+
+
+
+## OrbStack 에서 스크립트 실행 명령어 
+
+```bash
+orb push -m ubuntu ./setup-agent-env.sh /home/$(whoami)/setup-agent-env.sh
+orb push -m ubuntu ./agent-app.zip /home/$(whoami)/agent-app.zip
+
+
+ajdcnd1310021@ubuntu:~$ chmod +x ~/setup-agent-env.sh
+ajdcnd1310021@ubuntu:~$ sudo bash setup-agent-env.sh agent-app.zip
+sudo -u agent-admin -g agent-core /home/agent-admin/agent-app/bin/monitor.sh
+
+sudo tail -n 100 /var/log/agent-app/agent-app.out
+sudo tail -f -n 20 /var/log/agent-app/monitor.log
+```
+
+
+
+
