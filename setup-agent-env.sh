@@ -465,17 +465,32 @@ check_port() {
   ss -tuln 2>/dev/null | grep -q ":${AGENT_PORT} "
 }
 
+
+
 check_firewall() {
   if command -v firewall-cmd >/dev/null 2>&1; then
     if firewall-cmd --state 2>/dev/null | grep -qi "running"; then
       echo "[OK] firewalld is active"
-    else
-      echo "[WARNING] firewalld is not active"
+      return 0
     fi
-  else
-    echo "[WARNING] firewalld command not found"
   fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet firewalld 2>/dev/null; then
+      echo "[OK] firewalld is active"
+      return 0
+    fi
+  fi
+
+  if pgrep -f 'firewalld' >/dev/null 2>&1; then
+    echo "[OK] firewalld is active"
+    return 0
+  fi
+
+  echo "[WARNING] firewalld is not active"
 }
+
+
 
 read_cpu_total_idle() {
   awk '/^cpu / {
