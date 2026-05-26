@@ -167,6 +167,7 @@ configure_ssh() {
   info "Configuring SSH..."
 
   local sshd_config="/etc/ssh/sshd_config"
+  local ssh_port="20022"
 
   if [[ ! -f "${sshd_config}" ]]; then
     warn "sshd_config not found. Skipping SSH config."
@@ -175,10 +176,12 @@ configure_ssh() {
 
   cp "${sshd_config}" "${sshd_config}.bak.$(date +%Y%m%d%H%M%S)"
 
+  # 1) Make the main sshd config explicit.
+  #    Do not rely on the default Port 22 being commented out.
   if grep -qE '^[#[:space:]]*Port[[:space:]]+' "${sshd_config}"; then
-    sed -i 's/^[#[:space:]]*Port[[:space:]].*/Port 20022/' "${sshd_config}"
+    sed -i "s/^[#[:space:]]*Port[[:space:]].*/Port ${ssh_port}/" "${sshd_config}"
   else
-    echo "Port 20022" >> "${sshd_config}"
+    echo "Port ${ssh_port}" >> "${sshd_config}"
   fi
 
   if grep -qE '^[#[:space:]]*PermitRootLogin[[:space:]]+' "${sshd_config}"; then
@@ -187,42 +190,114 @@ configure_ssh() {
     echo "PermitRootLogin no" >> "${sshd_config}"
   fi
 
+  # 2) If sshd_config.d has an explicit Port 22, it can override or confuse
+  #    the effective config/generator result. Make visible Port directives consistent.
+  if [[ -d /etc/ssh/sshd_config.d ]]; then
+    while IFS= read -r conf_file; do
+      if grep -qE '^[[:space:]]*Port[[:space:]]+' "${conf_file}"; then
+        cp "${conf_file}" "${conf_file}.bak.$(date +%Y%m%d%H%M%S)"
+        sed -i "s/^[[:space:]]*Port[[:space:]].*/Port ${ssh_port}/" "${conf_file}"
+      fi
+    done < <(find /etc/ssh/sshd_config.d -type f -name '*.conf' 2>/dev/null | sort)
+  fi
+
   mkdir -p /run/sshd
 
+  # 3) Validate sshd config before touching the running service.
+  if command -v sshd >/dev/null 2>&1; then
+    sshd -t || fail "sshd config validation failed"
+  fi
+
+  # 4) Ubuntu 22.04 may use systemd socket activation.
+  #    In that case, ssh.socket itself can own the LISTEN port, not sshd.
   if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files | grep -q '^ssh\.socket'; then
-    info "Detected ssh.socket. Applying systemd socket override for port 20022..."
+    info "Detected ssh.socket. Applying systemd socket override for port ${ssh_port}..."
 
     mkdir -p /etc/systemd/system/ssh.socket.d
 
-    cat > /etc/systemd/system/ssh.socket.d/listen.conf <<'EOF'
+    cat > /etc/systemd/system/ssh.socket.d/listen.conf <<EOF
 [Socket]
 ListenStream=
-ListenStream=20022
+ListenStream=0.0.0.0:${ssh_port}
+ListenStream=[::]:${ssh_port}
 EOF
 
-    systemctl daemon-reload 2>/dev/null || true
+    systemctl daemon-reload || fail "systemctl daemon-reload failed"
+
+    # Stop both units first so the old sshd process cannot keep :22 open.
+    systemctl stop ssh 2>/dev/null || true
+    systemctl stop sshd 2>/dev/null || true
+    systemctl stop ssh.socket 2>/dev/null || true
+
+    # If a stale sshd still owns :22, terminate only that listener.
+    # This is mainly for local VM/container practice environments.
+    if ss -tulnp 2>/dev/null | grep -qE ':(22)\s+.*sshd'; then
+      warn "Stale sshd is still listening on 22. Terminating old sshd listener..."
+      local stale_pids
+      stale_pids="$(ss -tulnp 2>/dev/null \
+        | awk '/:22[[:space:]]/ && /sshd/ {print}' \
+        | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' \
+        | sort -u \
+        | tr '\n' ' ')"
+
+      if [[ -n "${stale_pids}" ]]; then
+        # shellcheck disable=SC2086
+        kill ${stale_pids} 2>/dev/null || true
+        sleep 1
+      fi
+    fi
+
     systemctl enable ssh.socket 2>/dev/null || true
-    systemctl restart ssh.socket 2>/dev/null || warn "ssh.socket restart failed"
+    systemctl start ssh.socket || fail "Failed to start ssh.socket"
+
+    # Start ssh.service if available, but do not hide a hard failure when neither unit works.
     systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
   else
+    info "ssh.socket not detected. Restarting ssh service directly..."
+
     if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files | grep -qE '^ssh\.service|^sshd\.service'; then
-      systemctl daemon-reload 2>/dev/null || true
+      systemctl daemon-reload || fail "systemctl daemon-reload failed"
       systemctl enable ssh 2>/dev/null || systemctl enable sshd 2>/dev/null || true
-      systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+      systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || fail "Failed to restart SSH service"
     else
-      service ssh restart 2>/dev/null || service sshd restart 2>/dev/null || warn "SSH service restart failed"
+      service ssh restart 2>/dev/null || service sshd restart 2>/dev/null || fail "SSH service restart failed"
     fi
   fi
 
-  ok "SSH configured: Port 20022, PermitRootLogin no"
+  ok "SSH config updated: Port ${ssh_port}, PermitRootLogin no"
 
   echo
   echo "====== SSH CONFIG CHECK ======"
   grep -E '^(Port|PermitRootLogin)' "${sshd_config}" || true
 
+  if [[ -d /etc/ssh/sshd_config.d ]]; then
+    grep -RniE '^[[:space:]]*Port[[:space:]]+' /etc/ssh/sshd_config.d 2>/dev/null || true
+  fi
+
+  echo
+  echo "====== SSH EFFECTIVE CONFIG CHECK ======"
+  if command -v sshd >/dev/null 2>&1; then
+    sshd -T 2>/dev/null | grep -Ei '^(port|permitrootlogin)\b' || true
+  fi
+
+  echo
+  echo "====== SSH SOCKET CONFIG CHECK ======"
+  systemctl cat ssh.socket 2>/dev/null || true
+
   echo
   echo "====== SSH LISTEN CHECK ======"
   ss -tulnp 2>/dev/null | grep -E ':(20022|22)\s' || true
+
+  # 5) Hard verification: the assignment requires SSH on 20022, not 22.
+  if ! ss -tulnp 2>/dev/null | grep -qE ':20022\s'; then
+    fail "SSH is not listening on ${ssh_port}. Check: systemctl status ssh.socket ssh"
+  fi
+
+  if ss -tulnp 2>/dev/null | grep -qE ':22\s'; then
+    fail "SSH is still listening on 22. Old sshd/socket was not fully replaced."
+  fi
+
+  ok "SSH is listening only on ${ssh_port}"
 }
 
 configure_firewall() {
